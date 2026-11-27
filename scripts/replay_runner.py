@@ -36,7 +36,12 @@ ADB = os.environ.get("BOT77_ADB") or (_HD_ADB if Path(_HD_ADB).exists() else shu
 # laptop, whose own disk has no room; recording stops below MIN_FREE_GB free there (BOT77_MIN_FREE_GB)
 RAW = Path(os.environ.get("BOT77_RAW", ROOT / "data/raw"))
 MIN_FREE_GB = float(os.environ.get("BOT77_MIN_FREE_GB", 30))
-UI = ROOT / os.environ.get("REPLAY_UI", "data/raw/replays/_ui")  # data/raw/replays/_ui_a16 on the Galaxy A16 (2026-11-13)
+# BOT77_STAGE: record onto this local folder (<STAGE>/<folder>/<date>/) and move each finished replay to RAW after it
+# ends. The LaCie on the second laptop drops off USB for a few seconds under sustained writes (2026-11-25/26: ~6 a night,
+# each one killed the recording in progress and the runner with it); staged, a drop only delays a copy.
+STAGE = Path(os.environ["BOT77_STAGE"]) if os.environ.get("BOT77_STAGE") else None
+STAGE_MIN_FREE_GB = 10
+UI =ROOT / os.environ.get("REPLAY_UI", "data/raw/replays/_ui")  # data/raw/replays/_ui_a16 on the Galaxy A16 (2026-11-13)
 W, H = 1080, 1920  # Android screen
 ENTRY_UP, ENTRY_DOWN = 330, 45  # an entry's fingerprint (both decks): from this far above its Watch button to this far above it
 VIEW_TOP = 420  # the list scrolls under the Battle Log header above this y
@@ -85,6 +90,10 @@ TAB_BAND = (290, 400, 180, 900)  # y0, y1, x0, x1 of the TV league tab title
 SOURCES = {"log": ("log_title", "replays"), "tv": ("tv_title", "tv_royale")}  # list screen template, output folder
 TITLE = "log_title"
 POS = json.loads((UI / "pos.json").read_text())
+# the A16's TV Royale is a popup that sits lower than BlueStacks' full screen (2026-11-18): its league band and
+# list top come from pos.json there
+TAB_BAND = tuple(POS.get("tab_band", TAB_BAND))
+VIEW_TOP = POS.get("view_top", VIEW_TOP)
 
 
 def seen(im: np.ndarray, name: str, slack: int = 40) -> bool:
@@ -123,7 +132,10 @@ def find_entry(im: np.ndarray, fp: np.ndarray) -> int | None:
     """Watch-button y of the entry with this fingerprint, if it's on screen."""
     r = cv2.matchTemplate(cv2.cvtColor(im, cv2.COLOR_BGR2GRAY), fp, cv2.TM_CCOEFF_NORMED)
     _, v, _, (x, y) = cv2.minMaxLoc(r)
-    return y + ENTRY_UP if v >= SAME_ENTRY else None
+    # TV: 0.85. The entry just watched comes back changed (view count, "ago"): 0.93 on the A16 (2026-11-18), right on
+    # SAME_ENTRY, and the run lost its place and dropped a league after one game; other entries there score <= 0.60.
+    # The Battle Log keeps 0.93 (every entry there has the bot's own deck)
+    return y + ENTRY_UP if v >= (0.85 if TITLE == "tv_title" else SAME_ENTRY) else None
 
 
 NUDGE = (540, 330)  # bot77.live.loop's tap for a screen with nothing safe to press
@@ -151,7 +163,9 @@ def open_log(d: Device) -> np.ndarray:
                 x, y = POS["end_ok"]; d.tap(x + 110, y + 50); last_ok = time.time()
         elif TITLE == "tv_title" and seen(im, "home_menu"):  # home screen: menu -> TV Royale (third item)
             x, y = POS["home_menu"]; d.tap(x + 50, y + 50); time.sleep(1.5)
-            d.tap(645, 422); time.sleep(4)
+            # "TV Royale", third item of the menu; the A16's sits lower than BlueStacks' (2026-11-18: 645,422 opened
+            # Leaderboards on it) -> pos.json menu_tv
+            d.tap(*POS.get("menu_tv", (645, 422))); time.sleep(4)
         elif TITLE == "tv_title":
             if time.time() - t0 > MAX_REPLAY_S:
                 sys.exit("TV Royale isn't open; open it in BlueStacks and run again")
@@ -295,7 +309,9 @@ def switch_tab(d: Device, arrow: str) -> bool:
 
 
 def to_top_tab(d: Device) -> None:
-    for _ in range(12):
+    # the league arrows wrap around (Ultimate Champion -> right -> Arena 1, 2026-11-18), and TV opens on any league,
+    # so going right reaches the top from anywhere in at most ~40 taps
+    for _ in range(45):
         if seen(open_log(d), "tv_top_tab", slack=20):
             return
         if not switch_tab(d, "tv_right"):
@@ -327,10 +343,68 @@ def next_button(d: Device, last_fp: np.ndarray | None, skip: int,
     return nb
 
 
+HOST = os.uname().nodename.split(".")[0]
+# scrcpy asked for 12M, but BlueStacks' encoder only ever gave ~6 Mbps (every TV replay through 2026-10-24: 180-220 MB).
+# The A16 really gives 12 (2026-11-18: 443 MB for 5 min), so 6M keeps the phone's video like the training data
+# and 5,000 replays inside the LaCie
+BITRATE = os.environ.get("BOT77_BITRATE", "6M")
+
+
+def probe(mp4: Path) -> dict:
+    """The recording's width/height/fps/duration (ffprobe); {"probe_error": ...} if it can't be read (a broken file)."""
+    r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                        "stream=width,height,avg_frame_rate:format=duration", "-of", "json", str(mp4)],
+                       capture_output=True, text=True)
+    try:
+        j = json.loads(r.stdout); s = j["streams"][0]; num, den = s["avg_frame_rate"].split("/")
+        return {"w": s["width"], "h": s["height"], "fps": round(int(num) / max(int(den), 1), 1),
+                "video_s": round(float(j["format"]["duration"]), 1)}
+    except (ValueError, KeyError, IndexError, ZeroDivisionError):
+        return {"probe_error": (r.stderr or "no video stream").strip()[:200]}
+
+
+def flush_stage(folder: str) -> int:
+    """Move finished staged replays (mp4 + its row in replay_NN.json) to RAW: copy under a temp name, rename, check the
+    size, append the row to that day's runner_log.jsonl, then drop the local mp4 + json. The entry crop stays staged as
+    well (known_fps + numbering work with the LaCie gone). Any OSError (the drive off USB) leaves the rest for next time.
+    Returns how many are still waiting."""
+    if STAGE is None:
+        return 0
+    pending = sorted((STAGE / folder).glob("*/replay_*.json"))
+    for side in pending:
+        try:
+            row = json.loads(side.read_text())
+            src = side.with_suffix(".mp4"); png = side.parent / f"{side.stem}_entry.png"
+            dst_dir = RAW / folder / side.parent.name
+            dst_dir.mkdir(parents=True, exist_ok=True)
+            dst = dst_dir / src.name
+            if png.exists() and not (dst_dir / png.name).exists():
+                shutil.copyfile(png, dst_dir / png.name)
+            if src.exists():
+                part = dst_dir / f".{src.name}.part"
+                shutil.copyfile(src, part)
+                if part.stat().st_size != src.stat().st_size:
+                    raise OSError(f"short copy of {src.name}")
+                os.replace(part, dst)
+            if not dst.exists() or dst.stat().st_size != row.get("bytes", dst.stat().st_size):
+                raise OSError(f"{dst} missing or wrong size")
+            log_p = dst_dir / "runner_log.jsonl"
+            if f'"file": "{src.name}"' not in (log_p.read_text() if log_p.exists() else ""):
+                with log_p.open("a") as f:
+                    f.write(json.dumps(row) + "\n")
+            src.unlink(missing_ok=True); side.unlink()
+        except ValueError as e:  # an unreadable row (half-written when the Mac died): leave it for a person
+            print(f"stage: {side.name} unreadable ({e}); skipped", flush=True)
+        except OSError as e:
+            print(f"stage: {side.name} not moved yet ({e})", flush=True)
+            break  # the drive is probably out: try again after the next replay
+    return len(list((STAGE / folder).glob("*/replay_*.json")))
+
+
 def record(d: Device, out: Path) -> subprocess.Popen:
     (ROOT / "data/logs").mkdir(parents=True, exist_ok=True)
     return subprocess.Popen(["scrcpy", "-s", d.s, "--no-window", "--no-audio", "--no-control", "--max-fps", "30",
-                             "--video-bit-rate", "12M", f"--record={out}"], env={**os.environ, "ADB": ADB},
+                             "--video-bit-rate", BITRATE, f"--record={out}"], env={**os.environ, "ADB": ADB},
                             stdout=subprocess.DEVNULL, stderr=open(ROOT / "data/logs/scrcpy_last.log", "w"),
                             # under nohup / `&` SIGINT is ignored and children inherit that; scrcpy must hear the stop
                             preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
@@ -349,23 +423,51 @@ def main() -> None:
     ap.add_argument("--by-index", action="store_true", help="Battle Log: walk the list by position from --skip on, not by "
                     "fingerprint (identical-looking friendly battles, lab nights)")
     ap.add_argument("--max-tabs", type=int, default=6, help="TV: leagues to go through, from the top")
+    ap.add_argument("--flush-only", action="store_true", help="just move staged replays (BOT77_STAGE) to BOT77_RAW")
     a = ap.parse_args()
     global TITLE
     TITLE, folder = SOURCES[a.source]
+    if a.flush_only:
+        sys.exit(f"{flush_stage(folder)} staged replay(s) still waiting")
     d = Device(a.device)
     root = RAW / folder
-    known = [] if a.no_known else known_fps(root)
-    out_dir = root / time.strftime("%Y-%m-%d")
-    out_dir.mkdir(parents=True, exist_ok=True)
-    first = 1 + max([int(p.stem.split("_")[1]) for p in out_dir.glob("replay_*.mp4")] or [0])
-    log = (out_dir / "runner_log.jsonl").open("a")
+    day = time.strftime("%Y-%m-%d")
+    out_dir = root / day  # where finished replays end up
+    rec_dir = STAGE / folder / day if STAGE else out_dir  # where they're recorded
+    rec_dir.mkdir(parents=True, exist_ok=True)
+    roots = [root] + ([STAGE / folder] if STAGE else [])
+    known = []
+    if not a.no_known:
+        for r in roots:
+            try:
+                known += known_fps(r)
+            except OSError as e:  # the LaCie out: the staged crops (every replay since staging began) still count
+                print(f"known: {r} unreadable ({e})", flush=True)
+
+    def taken() -> list[int]:
+        ns = []
+        for dd in {out_dir, rec_dir}:
+            try:
+                ns += [int(p.stem.split("_")[1]) for p in dd.glob("replay_*") if p.stem.split("_")[1].isdigit()]
+            except OSError:
+                pass
+        return ns
+    first = 1 + max(taken() or [0])
+    log = None if STAGE else (out_dir / "runner_log.jsonl").open("a")
+    flush_stage(folder)
     last_fp, tab = None, 0
     if a.source == "tv":
         to_top_tab(d)
     for i in range(first, first + a.n):
-        free_gb = shutil.disk_usage(out_dir).free / 1e9
-        if free_gb < MIN_FREE_GB:  # also catches the LaCie coming unplugged (the folder errors before this)
+        try:
+            free_gb = shutil.disk_usage(out_dir if out_dir.exists() else root).free / 1e9
+        except OSError:
+            free_gb = None if STAGE else 0  # staged: the LaCie being out for a moment doesn't stop recording
+        if free_gb is not None and free_gb < MIN_FREE_GB:  # unstaged, also catches the LaCie coming unplugged
             print(f"stopping: {free_gb:.0f} GB free on {out_dir} (< {MIN_FREE_GB:.0f})", flush=True); break
+        if STAGE and shutil.disk_usage(rec_dir).free / 1e9 < STAGE_MIN_FREE_GB:
+            print(f"stopping: under {STAGE_MIN_FREE_GB} GB free on {rec_dir} (the LaCie out too long?)", flush=True)
+            break
         nb = nth_button(d, a.skip + i - first) if a.by_index else next_button(d, last_fp, a.skip, known)
         while nb is None and a.source == "tv" and tab < a.max_tabs - 1:  # this league is done: one league down
             if not switch_tab(d, "tv_left"):
@@ -378,8 +480,8 @@ def main() -> None:
         im, by = nb
         last_fp = fingerprint(im, by)
         known.append(thumb(last_fp))
-        cv2.imwrite(str(out_dir / f"replay_{i:02d}_entry.png"), im[max(0, by - 560):by + 60])  # both decks
-        mkv = out_dir / f"replay_{i:02d}.mkv"
+        cv2.imwrite(str(rec_dir / f"replay_{i:02d}_entry.png"), im[max(0, by - 560):by + 60])  # both decks
+        mkv = rec_dir / f"replay_{i:02d}.mkv"
         # scrcpy occasionally fails to start (2026-10-12 replay 47; 2026-10-13 replay 140 failed 3 tries 2.5 s apart,
         # then started fine by hand): retry with growing waits, stderr kept in data/logs/scrcpy_last.log
         for wait in (0, 5, 10, 20, 30):
@@ -390,7 +492,7 @@ def main() -> None:
                 break
             print(f"[{i}] screen recorder didn't start; retrying", flush=True)
         else:
-            (out_dir / f"replay_{i:02d}_entry.png").unlink(missing_ok=True)
+            (rec_dir / f"replay_{i:02d}_entry.png").unlink(missing_ok=True)
             sys.exit(f"[{i}] screen recorder won't start; stopping")
         d.tap(900, by)
         t0 = time.time()
@@ -417,17 +519,27 @@ def main() -> None:
                 rec.kill()
         mp4 = mkv.with_suffix(".mp4")
         if not mkv.exists():  # recorder died mid-replay: skip this game (its entry crop goes, so a later run retries it)
-            (out_dir / f"replay_{i:02d}_entry.png").unlink(missing_ok=True)
+            (rec_dir / f"replay_{i:02d}_entry.png").unlink(missing_ok=True)
             known.pop()
             print(f"[{i}] no recording (screen recorder died); skipped", flush=True)
             continue
         subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(mkv), "-c", "copy", str(mp4)], check=True)
         mkv.unlink()
         dur = time.time() - t0
-        log.write(json.dumps({"i": i, "file": mp4.name, "started": time.strftime("%H:%M:%S", time.localtime(t0)),
+        row = {"i": i, "file": mp4.name, "started": time.strftime("%H:%M:%S", time.localtime(t0)),
                               "seconds": round(dur), "end_seen": ended,
-                              **({"tab": tab} if a.source == "tv" else {})}) + "\n"); log.flush()
+                              **({"tab": tab} if a.source == "tv" else {}),
+                              # 2026-11-18 (second laptop, docs/handoff-laptop2.md): enough to audit a run from the log
+                              # alone -- which machine/phone, when exactly, and whether the file is a whole, readable video
+                              "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(t0)), "host": HOST,
+                              "device": d.s, "bytes": mp4.stat().st_size, **probe(mp4)}
+        if STAGE:  # the row goes with the file: flush_stage appends it to the LaCie's log once the mp4 is there
+            mp4.with_suffix(".json").write_text(json.dumps(row))
+        else:
+            log.write(json.dumps(row) + "\n"); log.flush()
         print(f"[{i}] {mp4.name}: {dur:.0f} s{'' if ended else ' (end screen NOT seen: timed out)'}", flush=True)
+        if STAGE and (left := flush_stage(folder)):
+            print(f"stage: {left} replay(s) waiting for {root}", flush=True)
         # not ended: the next open_log taps OK if it's an end screen after all, or waits for the list
     print("done:", out_dir)
 
