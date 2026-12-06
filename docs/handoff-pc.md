@@ -29,7 +29,8 @@ for now (phone + scrcpy).
 | `pc/links.tsv` | Every symlink the Mac's `data/` had (path, target). exFAT can't hold symlinks | Rebuild the ones you need (below) |
 | `raw/` | Every video: the new `tv_royale/2026-11-18 … 12-05`, older TV and Battle Log replays, live games, Cole's own games | Leave on the LaCie or copy to an internal drive; link it in |
 | `raw/replays/_ui_a16/` | The A16 replay-viewer templates (`REPLAY_UI`) | Read by the reader |
-| `external/` (11 GB) | Detector training datasets | Only to retrain the detector |
+| `external/` (11 GB on the Mac, 55 GB on the LaCie) | Detector training datasets | Only to retrain the detector |
+| `pc/external_links.tsv` | The 954 symlinks inside `external/` (`synth_v1`, `gen_dataset` → `katacr_dataset`), both paths relative to `external/` | Rebuild before retraining the detector |
 
 `data/cache/` (training shards) was **not** copied; it can be rebuilt. Each day folder's `runner_log.jsonl` has one row
 per replay: `tab` is the TV league (0 = top, 15 = lowest), plus `end_seen`, `video_s`, `bytes`.
@@ -118,5 +119,7 @@ per replay: `tab` is the TV league (0 = top, 15 = lowest), plus `end_seen`, `vid
   permanent: old table states can no longer be read. It needs his go.
 - How much internal disk the PC has, and which CPU. These set the worker counts and whether to copy the videos off
   the LaCie.
-- **Recording is stopped** (the LaCie was unplugged from the second laptop on 12-05, with 191 GB free before this
-  copy). More recording needs space first.
+- **Recording is stopped.** The LaCie is full: **1.3 GB free** after this copy (191 GB before). exFAT stores every
+  file in 128 KB blocks, so the 11 GB of small detector images take 55 GB there. Once `external/` is on the PC's own
+  disk it can be deleted from the LaCie to get about 55 GB back, but only with Cole's go. Nothing new can be written to
+  the LaCie until then.
